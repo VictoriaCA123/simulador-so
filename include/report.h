@@ -1,11 +1,6 @@
 /**
  * @file report.h
- * @brief Visualización (ps, pcb, gantt, stats) y registro de métricas.
- *
- * 
- *
- * 
- * 
+ * @brief Visualización (ps, pcb, gantt, stats, pagetable) y registro de métricas.
  */
 #ifndef REPORT_H
 #define REPORT_H
@@ -21,6 +16,9 @@ void report_gantt();
 
 /** Promedios de WT, TAT, RT y % de uso de CPU. */
 void report_stats();
+
+/** Fase II: tabla de páginas de un proceso. @return false si el PID no existe. */
+bool report_pagetable(int pid);
 
 /**
  * Registra que en el tick actual ejecutó `pid` (NO_PID = IDLE).
