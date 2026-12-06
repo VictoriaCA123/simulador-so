@@ -9,13 +9,17 @@
  *   
  * 
  */
+
+
 #include "report.h"
 
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "mmu.h"
 #include "pcb.h"
 
 /** Nombre de un proceso para el Gantt ("IDLE" si no hubo proceso). REQUIERE lock. */
@@ -179,4 +183,70 @@ void gantt_record_locked(int pid) {
         }
     }
     g_kernel.gantt.push_back({t, t + 1, pid});
+}
+
+
+/* ===================================================================== */
+/*                  Fase II: comando pagetable <PID>                      */
+/* ===================================================================== */
+
+/** Rellena con espacios hasta `width` caracteres visibles (cuenta UTF-8, no bytes). */
+static std::string pad_right(const std::string& s, size_t width) {
+    size_t visible = 0;
+    for (unsigned char c : s) {
+        if ((c & 0xC0) != 0x80) visible++;   // los bytes de continuación UTF-8 no cuentan
+    }
+    return visible >= width ? s : s + std::string(width - visible, ' ');
+}
+
+bool report_pagetable(int pid) {
+    // Todo el texto se arma bajo el lock y se imprime DESPUÉS de soltarlo.
+    std::ostringstream out;
+    {
+        KernelLock lock;
+        const PCB* pcb = kernel_find_locked(pid);
+        auto it = g_mmu.tables.find(pid);
+        if (pcb == nullptr || it == g_mmu.tables.end()) return false;
+        const PageTable& pt = it->second;
+
+        out << "==================================================\n"
+            << "TABLA DE PÁGINAS - Proceso: " << pcb->name << " (PID: " << pid << ")\n"
+            << "Tamaño: " << pt.size_kb << " KB | Total Páginas: " << pt.total_pages
+            << " | Marcos: " << pt.resident_count << "/" << RESIDENT_LIMIT << "\n";
+
+        // La secuencia puede tener hasta 100000 valores: se muestran los primeros.
+        constexpr size_t MAX_SHOWN = 40;
+        out << "Secuencia Generada (" << pt.ref_string.size() << " ticks): [";
+        for (size_t i = 0; i < pt.ref_string.size() && i < MAX_SHOWN; ++i) {
+            if (i > 0) out << ", ";
+            out << pt.ref_string[i];
+        }
+        if (pt.ref_string.size() > MAX_SHOWN) {
+            out << ", ... (+" << (pt.ref_string.size() - MAX_SHOWN) << " más)";
+        }
+        out << "]\n";
+        if (pt.released) out << "(Proceso terminado: sus marcos fueron liberados)\n";
+        out << "==================================================\n"
+            << "Pág. Lógica | Marco Físico | Bit Presencia (P) | Info (Carga/Uso)\n"
+            << std::string(65, '-') << "\n";
+
+        for (size_t p = 0; p < pt.entries.size(); ++p) {
+            const PageTableEntry& e = pt.entries[p];
+            out << pad_right(std::to_string(p), 12) << "| "
+                << pad_right(e.present ? std::to_string(e.frame) : "-", 13) << "| "
+                << pad_right(e.present ? "1" : "0", 18) << "| ";
+            if (e.present) {
+                out << "Tick carga: " << e.load_tick << " | Último uso: " << e.last_access;
+            } else if (e.last_access >= 0) {
+                out << (pt.released ? "Liberada al terminar" : "Expulsada")
+                    << " (último uso: tick " << e.last_access << ")";
+            } else {
+                out << "No cargada";
+            }
+            out << "\n";
+        }
+        out << "==================================================\n";
+    }
+    std::cout << out.str();
+    return true;
 }
