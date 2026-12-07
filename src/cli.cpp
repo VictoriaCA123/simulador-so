@@ -23,6 +23,8 @@
 #include <iostream>
 #include <vector>
 
+#include "mem_report.h"
+#include "mmu.h"
 #include "pcb.h"
 #include "report.h"
 #include "utils.h"
@@ -66,8 +68,8 @@ static bool g_cli_exit = false;
 
 /** MODELO: copiar este patrón para los demás comandos. */
 static void cmd_create(const Args& a) {
-    const char* usage = "create <nombre> <burst_time> [prioridad]";
-    if (!check_argc(a, 3, 4, usage)) return;
+    const char* usage = "create <nombre> <burst_time> <tam_kb> [prioridad]";
+    if (!check_argc(a, 4, 5, usage)) return;
 
     if (!is_valid_name(a[1])) {
         err_param("Nombre inválido. Use 1-" + std::to_string(MAX_NAME_LEN) +
@@ -77,19 +79,27 @@ static void cmd_create(const Args& a) {
     int burst = 0;
     if (!get_int_arg(a[2], 1, MAX_BURST, "El burst", burst)) return;
 
+    int tam_kb = 0;
+    if (!get_int_arg(a[3], 1, MAX_TAM_KB, "El tamaño (tam_kb)", tam_kb)) return;
+
     int prio = DEFAULT_PRIORITY;
-    if (a.size() == 4 && !get_int_arg(a[3], MIN_PRIORITY, MAX_PRIORITY, "La prioridad", prio)) return;
+    if (a.size() == 5 && !get_int_arg(a[4], MIN_PRIORITY, MAX_PRIORITY, "La prioridad", prio)) return;
 
     int pid;
     {
         KernelLock lock;
         pid = kernel_add_process_locked(a[1], burst, prio, g_kernel.clock_ticks);
+        // Fase II: el PCB no se toca; la MMU guarda su propia tabla vinculada por PID.
+        // Ambas altas ocurren en la MISMA sección crítica: el hilo CPU nunca ve
+        // un proceso sin su tabla de páginas.
+        if (pid != NO_PID) mmu_register_process_locked(pid, tam_kb, burst);
     }
     if (pid == NO_PID) {
         err_param("Tabla de procesos llena (máximo " + std::to_string(MAX_PROCESSES) + ").");
         return;
     }
-    std::cout << "[OK]: Proceso '" << a[1] << "' creado con PID " << pid << ".\n";
+    std::cout << "[OK]: Proceso '" << a[1] << "' creado con PID " << pid << " ("
+              << tam_kb << " KB, " << mmu_pages_for(tam_kb) << " páginas).\n";
 }
 
 static void cmd_load(const Args& a) {
@@ -105,24 +115,72 @@ static void cmd_ps(const Args& a) {
     report_ps();
 }
 
-static void cmd_pcb(const Args& a) {
-    if (!check_argc(a, 2, 2, "pcb <PID>")) return;
-
-    int pid = 0;
-    ParseStatus st = parse_int(a[1], INT_MIN, INT_MAX, pid);
-    bool es_negativo = !a[1].empty() && a[1][0] == '-';
+/**
+ * Valida el argumento <PID> de "pcb" y "pagetable".
+ * @return true si es un entero positivo que cabe en int (queda en `pid`);
+ *         false si ya imprimió el error (tipo inválido, o PID gigante inexistente).
+ */
+static bool parse_pid_arg(const std::string& s, int& pid) {
+    ParseStatus st = parse_int(s, INT_MIN, INT_MAX, pid);
+    bool es_negativo = !s.empty() && s[0] == '-';
 
     // Caso 1: no es un entero, o es <= 0  -> error de TIPO
     if (st == ParseStatus::NOT_INTEGER ||
         (st == ParseStatus::OK && pid <= 0) ||
         (st == ParseStatus::OUT_OF_RANGE && es_negativo)) {
         err_type("El PID debe ser un número entero positivo.");
+        return false;
+    }
+    // Caso 2: entero positivo tan grande que no cabe en int -> no puede existir
+    if (st == ParseStatus::OUT_OF_RANGE) {
+        err_param("No existe un proceso con PID " + s + ".");
+        return false;
+    }
+    return true;
+}
+
+static void cmd_pcb(const Args& a) {
+    if (!check_argc(a, 2, 2, "pcb <PID>")) return;
+    int pid = 0;
+    if (!parse_pid_arg(a[1], pid)) return;
+    // Entero positivo válido, pero puede no existir
+    if (!report_pcb(pid)) err_param("No existe un proceso con PID " + a[1] + ".");
+}
+
+/* ---------------------------- Comandos de Fase II ---------------------------- */
+
+static void cmd_set_repl(const Args& a) {
+    if (!check_argc(a, 2, 2, "set_repl <FIFO|LRU>")) return;
+
+    ReplPolicy policy;
+    if (a[1] == "FIFO")      policy = ReplPolicy::FIFO;
+    else if (a[1] == "LRU")  policy = ReplPolicy::LRU;
+    else {
+        err_param("Algoritmo de reemplazo no reconocido. Algoritmos válidos: FIFO, LRU.");
         return;
     }
-    // Caso 2: es un entero positivo, pero no existe (o es tan grande que no cabe en int)
-    if (st == ParseStatus::OUT_OF_RANGE || !report_pcb(pid)) {
-        err_param("No existe un proceso con PID " + a[1] + ".");
+    {
+        KernelLock lock;
+        mmu_set_policy_locked(policy);
     }
+    std::cout << "[OK]: Política de reemplazo = " << a[1] << ".\n";
+}
+
+static void cmd_mem(const Args& a) {
+    if (!check_argc(a, 1, 1, "mem")) return;
+    report_mem();
+}
+
+static void cmd_pagetable(const Args& a) {
+    if (!check_argc(a, 2, 2, "pagetable <PID>")) return;
+    int pid = 0;
+    if (!parse_pid_arg(a[1], pid)) return;
+    if (!report_pagetable(pid)) err_param("No existe un proceso con PID " + a[1] + ".");
+}
+
+static void cmd_pagefaults(const Args& a) {
+    if (!check_argc(a, 1, 1, "pagefaults")) return;
+    report_pagefaults();
 }
 
 static void cmd_set_sched(const Args& a) {
@@ -210,21 +268,30 @@ static void cmd_help(const Args& a) {
         "              MANUAL RAPIDO DEL SIMULADOR DE KERNEL\n"
         "==================================================================\n"
         "PROCESOS\n"
-        "  create <nombre> <burst> [prioridad]\n"
+        "  create <nombre> <burst> <tam_kb> [prioridad]\n"
         "      Crea un proceso. nombre: 1-" << MAX_NAME_LEN << " caracteres (letras, digitos, _ - .)\n"
-        "      burst: entero 1-" << MAX_BURST << "   prioridad: " << MIN_PRIORITY << "-" << MAX_PRIORITY
+        "      burst: entero 1-" << MAX_BURST << "   tam_kb: 1-" << MAX_TAM_KB
+                 << " (paginas de " << PAGE_SIZE_KB << " KB)\n"
+        "      prioridad: " << MIN_PRIORITY << "-" << MAX_PRIORITY
                  << " (defecto " << DEFAULT_PRIORITY << ")\n"
-        "      Ej: create P1 5 2\n"
+        "      Ej: create P1 5 32 2\n"
         "  load <archivo>\n"
         "      Carga procesos desde un archivo. Una linea por proceso:\n"
-        "      NOMBRE, BURST, PRIORIDAD, LLEGADA   (# = comentario)\n"
-        "      Ej: load tests/workload_test.txt\n"
+        "      NOMBRE, BURST, PRIORIDAD, LLEGADA, TAM_KB   (# = comentario)\n"
+        "      Ej: load tests/prueba_mem.txt\n"
         "\n"
         "CONSULTA\n"
         "  ps            Tabla con el estado de todos los procesos\n"
         "  pcb <PID>     Detalle del PCB de un proceso.  Ej: pcb 1\n"
         "  gantt         Diagrama de Gantt hasta el instante actual\n"
         "  stats         Tiempos promedio (espera, retorno, respuesta) y uso de CPU\n"
+        "\n"
+        "MEMORIA (Fase II)  RAM " << RAM_SIZE_KB << " KB = " << NUM_FRAMES << " marcos de " << PAGE_SIZE_KB
+                 << " KB, " << RESIDENT_LIMIT << " marcos por proceso\n"
+        "  set_repl <FIFO|LRU>  Algoritmo de reemplazo de paginas (defecto FIFO)\n"
+        "  mem                  Mapa fisico de la RAM (los 8 marcos)\n"
+        "  pagetable <PID>      Tabla de paginas y secuencia de referencias de un proceso\n"
+        "  pagefaults           Historial de hits/fallos/reemplazos y resumen\n"
         "\n"
         "PLANIFICACION\n"
         "  set_sched RR [quantum]   Round Robin. quantum: 1-" << MAX_QUANTUM
@@ -267,6 +334,8 @@ static const Command COMMANDS[] = {
     {"start", cmd_start},   {"pause", cmd_pause},         {"gantt", cmd_gantt},
     {"stats", cmd_stats},   {"help", cmd_help},           {"exit", cmd_exit},
     {"gui", cmd_gui},
+    {"set_repl", cmd_set_repl}, {"mem", cmd_mem},
+    {"pagetable", cmd_pagetable}, {"pagefaults", cmd_pagefaults},
 };
 
 bool cli_execute_line(const std::string& line) {
@@ -326,6 +395,7 @@ struct LoadedJob {
     int burst   = 0;
     int prio    = 0;
     int arrival = 0;
+    int tam_kb  = 0;   // Fase II: tamaño del proceso en KB
 };
 
 /** Valida un campo numérico. Si falla, deja la explicación en `err`. */
@@ -350,8 +420,9 @@ static bool parse_load_line(const std::string& line, LoadedJob& job, std::string
         return false;
     }
     Args f = split_csv(line);
-    if (f.size() != 4) {
-        err = "tiene " + std::to_string(f.size()) + " campo(s), se esperaban 4";
+    if (f.size() != 5) {
+        err = "tiene " + std::to_string(f.size()) + " campo(s), se esperaban 5 "
+              "(NOMBRE, BURST, PRIORIDAD, ARRIVAL, TAM_KB)";
         return false;
     }
     if (!is_valid_name(f[0])) {
@@ -362,7 +433,8 @@ static bool parse_load_line(const std::string& line, LoadedJob& job, std::string
     job.name = f[0];
     return load_int_field(f[1], 1, MAX_BURST, "burst", job.burst, err) &&
            load_int_field(f[2], MIN_PRIORITY, MAX_PRIORITY, "prioridad", job.prio, err) &&
-           load_int_field(f[3], 0, MAX_ARRIVAL, "llegada", job.arrival, err);
+           load_int_field(f[3], 0, MAX_ARRIVAL, "llegada", job.arrival, err) &&
+           load_int_field(f[4], 1, MAX_TAM_KB, "tam_kb", job.tam_kb, err);
 }
 
 /** Comprueba que la ruta exista y sea un archivo normal (no una carpeta ni un dispositivo). */
@@ -437,7 +509,10 @@ int cli_load_workload(const std::string& path) {
         int libres = MAX_PROCESSES - static_cast<int>(g_kernel.table.size());
         if (static_cast<int>(jobs.size()) <= libres) {
             for (const LoadedJob& j : jobs) {
-                pids.push_back(kernel_add_process_locked(j.name, j.burst, j.prio, j.arrival));
+                int pid = kernel_add_process_locked(j.name, j.burst, j.prio, j.arrival);
+                pids.push_back(pid);
+                // Fase II: la entrada de la MMU se crea en la misma sección crítica.
+                mmu_register_process_locked(pid, j.tam_kb, j.burst);
             }
         }
     }                      // ---- fin: aquí se libera el mutex solo ----
@@ -450,7 +525,8 @@ int cli_load_workload(const std::string& path) {
     }
     for (size_t k = 0; k < pids.size(); ++k) {
         std::cout << "  PID " << pids[k] << " -> " << jobs[k].name
-                  << " (llegada en tick " << jobs[k].arrival << ")\n";
+                  << " (llegada en tick " << jobs[k].arrival << ", "
+                  << jobs[k].tam_kb << " KB, " << mmu_pages_for(jobs[k].tam_kb) << " paginas)\n";
     }
     if (skipped > 0) {
         std::cout << "[AVISO]: " << skipped << " linea(s) omitida(s) por errores.\n";
