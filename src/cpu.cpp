@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <iterator>
 #include <unistd.h>
+#include "mmu.h"
 #include "pcb.h"
 #include "report.h"
 
@@ -123,6 +124,15 @@ void cpu_tick_locked() {
     if (process->first_run_time < 0) {
         process->first_run_time = g_kernel.clock_ticks;
     }
+
+    // Fase II: la MMU resuelve (de forma síncrona) el acceso a memoria de este
+    // tick ANTES de consumir la ráfaga. El índice en la cadena de referencias
+    // es el avance del proceso: burst_inicial - burst_restante.
+    // tick + 1 = instante en que termina este tick (el primero es el tick 1).
+    mmu_access_locked(process->pid,
+                      process->burst_initial - process->burst_remaining,
+                      g_kernel.clock_ticks + 1);
+
     process->burst_remaining--;
     process->quantum_used++;
     g_kernel.busy_ticks++;
@@ -138,6 +148,7 @@ void cpu_tick_locked() {
         process->state = ProcState::TERMINATED;
         process->finish_time = g_kernel.clock_ticks + 1;
         g_kernel.running_pid = NO_PID;
+        mmu_free_process_locked(process->pid);   // Fase II: marcos -> FREE
     }
 
     gantt_record_locked(executed_pid);

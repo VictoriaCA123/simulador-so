@@ -24,11 +24,9 @@ bool cli_execute_line(const std::string& line);
 
 /**
  * Carga un archivo de traza (comando load).
- * Formato por línea:  NOMBRE, BURST, PRIORIDAD, ARRIVAL
- * Líneas vacías y las que empiezan por '#' se ignoran; las líneas
- * inválidas se reportan con su número y se omiten.
- * La inserción es atómica: se cargan todos los procesos válidos o ninguno.
- * Imprime sus propios mensajes de error.
+ * Formato por línea:  NOMBRE, BURST, PRIORIDAD, ARRIVAL, TAM_KB
+ * (Fase II: TAM_KB es el tamaño del proceso en KB; con él se crea su
+ * tabla de páginas en la MMU, vinculada al PCB por el PID.)
  * @return cantidad de procesos cargados (> 0), o -1 si no se cargó nada
  *         (ruta inexistente, carpeta, sin permisos, sin procesos válidos
  *         o sin espacio en la tabla).

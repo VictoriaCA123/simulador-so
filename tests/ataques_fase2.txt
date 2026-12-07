@@ -1,0 +1,34 @@
+# ---- Ataques Fase II (create / load / memoria): nada de esto debe colapsar ----
+create SinTam 5
+create TamCero 5 0
+create TamNeg 5 -8
+create TamLetra 5 abc
+create TamDecimal 5 8.5
+create TamGigante 5 99999999
+create TamDesbordado 5 99999999999999999999
+create Ok_Mem 3 24 2 sobra
+create Ok_Mem 3 24 9
+create Ok_Mem 3 24 2
+set_repl
+set_repl fifo
+set_repl lru
+set_repl RR
+set_repl LRU FIFO
+set_repl 123
+set_repl LRU
+set_repl FIFO
+mem extra
+pagetable
+pagetable abc
+pagetable -1
+pagetable 0
+pagetable +1
+pagetable 1.5
+pagetable 99999999999999999999
+pagetable 999
+pagetable 1 2
+pagefaults extra
+pagefaults
+load tests/workload_malo.txt
+mem
+pagetable 1
